@@ -6,6 +6,7 @@ This BepInEx plugin for the game Signalis features:
 - Ultrawide support with several fixes to accommodate.
 - Custom resolution support.
 - Intro/logos skip.
+- Fix for radio microstuttering.
 
 ## Installation
 - Grab the latest release of SignalisFix from [here.](https://github.com/Lyall/SignalisFix/releases)
