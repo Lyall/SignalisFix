@@ -10,6 +10,8 @@ using UnityEngine.SceneManagement;
 using UnityEngine.Events;
 
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System;
 
 namespace SignalisFix
@@ -26,6 +28,7 @@ namespace SignalisFix
         // Features
         public static ConfigEntry<bool> bUltrawideFixes;
         public static ConfigEntry<bool> bIntroSkip;
+        public static ConfigEntry<bool> bRadioStutterFix;
 
         internal static new ManualLogSource Log;
 
@@ -68,6 +71,11 @@ namespace SignalisFix
                                  true,
                                 "Skip intro logos.");
 
+            bRadioStutterFix = Config.Bind("General",
+                                "RadioStutterFix",
+                                true,
+                                "Fix microstuttering when the radio is turned on.");
+
             if (bCustomResolution.Value)
             {
                 var __0 = (int)fDesiredResolutionX.Value;
@@ -95,6 +103,11 @@ namespace SignalisFix
             if (bIntroSkip.Value)
             {
                 Harmony.CreateAndPatchAll(typeof(IntroSkipPatch));
+            }
+
+            if (bRadioStutterFix.Value)
+            {
+                Harmony.CreateAndPatchAll(typeof(RadioStutterFixPatch));
             }
 
             SceneManager.sceneLoaded += (UnityAction<Scene, LoadSceneMode>)OnSceneLoaded;
@@ -363,6 +376,241 @@ namespace SignalisFix
             {
                 __instance.Skip();
                 Log.LogInfo($"Skipped intro.");
+            }
+        }
+
+        [HarmonyPatch]
+        public class RadioStutterFixPatch
+        {
+            private const int FMOD_OK = 0;
+            private const int FMOD_ERR_INVALID_HANDLE = 30;
+            private const int FMOD_DSP_TYPE_FFT = 29;
+            private const int FMOD_DSP_FFT_WINDOWSIZE = 0;
+            private const int FMOD_DSP_FFT_WINDOWTYPE = 1;
+            private const int FMOD_DSP_FFT_SPECTRUMDATA = 2;
+            private const int FMOD_CHANNELCONTROL_DSP_TAIL = -3;
+            private const int FftWindowSize = 512;
+            private const float RetryInterval = 0.1f;
+            private const float ValidateInterval = 1.0f;
+
+            private sealed class RadioFftState
+            {
+                public IntPtr Bus, Group, Dsp;
+                public bool BusLocked;
+                public float NextRetry, NextValidate;
+            }
+
+            private static readonly Dictionary<IntPtr, RadioFftState> States = new();
+            private static readonly Dictionary<IntPtr, int> BusLockRefs = new();
+            private static MethodInfo isInitGetter, coreGetter, studioGetter, windowTypeGetter;
+            private static FieldInfo coreHandleField, studioHandleField;
+            private static bool warnedMissingFmod;
+
+            [DllImport("fmodstudio")] private static extern int FMOD5_System_CreateDSPByType(IntPtr system, int type, out IntPtr dsp);
+            [DllImport("fmodstudio")] private static extern int FMOD5_DSP_SetParameterInt(IntPtr dsp, int index, int value);
+            [DllImport("fmodstudio")] private static extern int FMOD5_DSP_GetParameterData(IntPtr dsp, int index, out IntPtr data, out uint length, IntPtr valuestr, int valuestrlen);
+            [DllImport("fmodstudio")] private static extern int FMOD5_DSP_Release(IntPtr dsp);
+            [DllImport("fmodstudio")] private static extern int FMOD5_ChannelGroup_AddDSP(IntPtr channelgroup, int index, IntPtr dsp);
+            [DllImport("fmodstudio")] private static extern int FMOD5_ChannelGroup_RemoveDSP(IntPtr channelgroup, IntPtr dsp);
+            [DllImport("fmodstudio")] private static extern int FMOD5_ChannelGroup_GetDSPIndex(IntPtr channelgroup, IntPtr dsp, out int index);
+            [DllImport("fmodstudio")] private static extern int FMOD_Studio_System_GetBus(IntPtr system, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, out IntPtr bus);
+            [DllImport("fmodstudio")] private static extern int FMOD_Studio_Bus_GetChannelGroup(IntPtr bus, out IntPtr group);
+            [DllImport("fmodstudio")] private static extern int FMOD_Studio_Bus_LockChannelGroup(IntPtr bus);
+            [DllImport("fmodstudio")] private static extern int FMOD_Studio_Bus_UnlockChannelGroup(IntPtr bus);
+
+            private static bool EnsureFmodBindings()
+            {
+                if (coreHandleField != null && studioHandleField != null)
+                    return true;
+
+                Type rm = AccessTools.TypeByName("FMODUnity.RuntimeManager") ?? AccessTools.TypeByName("Il2CppFMODUnity.RuntimeManager");
+                if (rm == null)
+                {
+                    try { var asm = Assembly.Load("FMODUnity"); rm = asm?.GetType("FMODUnity.RuntimeManager") ?? asm?.GetType("Il2CppFMODUnity.RuntimeManager"); }
+                    catch { }
+                }
+                if (rm != null)
+                {
+                    isInitGetter = AccessTools.PropertyGetter(rm, "IsInitialized");
+                    coreGetter = AccessTools.PropertyGetter(rm, "CoreSystem");
+                    studioGetter = AccessTools.PropertyGetter(rm, "StudioSystem");
+                    coreHandleField = coreGetter != null ? AccessTools.Field(coreGetter.ReturnType, "handle") : null;
+                    studioHandleField = studioGetter != null ? AccessTools.Field(studioGetter.ReturnType, "handle") : null;
+                    windowTypeGetter ??= AccessTools.PropertyGetter(typeof(RadioManager), "windowType");
+                }
+                if (coreHandleField != null && studioHandleField != null)
+                    return true;
+
+                if (!warnedMissingFmod)
+                {
+                    warnedMissingFmod = true;
+                    Log.LogWarning("RadioStutterFix: Could not resolve FMODUnity.RuntimeManager handles; falling back to original radio FFT.");
+                }
+                return false;
+            }
+
+            private static bool TryGetFmodSystems(out IntPtr core, out IntPtr studio)
+            {
+                core = studio = IntPtr.Zero;
+                if (isInitGetter != null && !(bool)isInitGetter.Invoke(null, null))
+                    return false;
+                core = (IntPtr)coreHandleField.GetValue(coreGetter.Invoke(null, null));
+                studio = (IntPtr)studioHandleField.GetValue(studioGetter.Invoke(null, null));
+                return core != IntPtr.Zero && studio != IntPtr.Zero;
+            }
+
+            private static bool AcquireBusLock(IntPtr bus)
+            {
+                if (BusLockRefs.TryGetValue(bus, out int refs)) { BusLockRefs[bus] = refs + 1; return true; }
+                if (FMOD_Studio_Bus_LockChannelGroup(bus) != FMOD_OK) return false;
+                BusLockRefs[bus] = 1;
+                return true;
+            }
+
+            private static void ReleaseBusLock(IntPtr bus, bool unlockNative)
+            {
+                if (!BusLockRefs.TryGetValue(bus, out int refs)) return;
+                if (refs > 1) { BusLockRefs[bus] = refs - 1; return; }
+                BusLockRefs.Remove(bus);
+                if (unlockNative) FMOD_Studio_Bus_UnlockChannelGroup(bus);
+            }
+
+            private static void Release(RadioManager manager, bool clearSamples)
+            {
+                if (manager == null || manager.Pointer == IntPtr.Zero || !States.Remove(manager.Pointer, out var state))
+                    return;
+
+                manager.init = false;
+                manager.lastRequest = 0f;
+                if (clearSamples && manager.samples != null)
+                    manager.samples.AsSpan().Clear();
+
+                bool fmodAlive = TryGetFmodSystems(out _, out _);
+                if (fmodAlive && state.Dsp != IntPtr.Zero)
+                {
+                    if (state.Group != IntPtr.Zero)
+                        FMOD5_ChannelGroup_RemoveDSP(state.Group, state.Dsp);
+                    FMOD5_DSP_Release(state.Dsp);
+                }
+                if (state.BusLocked && state.Bus != IntPtr.Zero)
+                    ReleaseBusLock(state.Bus, fmodAlive);
+            }
+
+            private static bool TryAttach(RadioManager manager, RadioFftState state, float now)
+            {
+                if (now < state.NextRetry) return false;
+                state.NextRetry = now + RetryInterval;
+
+                if (!TryGetFmodSystems(out IntPtr core, out IntPtr studio) ||
+                    string.IsNullOrEmpty(manager.bus) ||
+                    FMOD_Studio_System_GetBus(studio, manager.bus, out IntPtr bus) != FMOD_OK ||
+                    bus == IntPtr.Zero)
+                    return false;
+
+                if (!state.BusLocked || state.Bus != bus)
+                {
+                    if (state.BusLocked && state.Bus != IntPtr.Zero)
+                        ReleaseBusLock(state.Bus, unlockNative: true);
+                    state.Bus = IntPtr.Zero;
+                    state.BusLocked = false;
+                    if (!AcquireBusLock(bus))
+                        return false;
+                    state.Bus = bus;
+                    state.BusLocked = true;
+                }
+
+                if (FMOD_Studio_Bus_GetChannelGroup(bus, out IntPtr group) != FMOD_OK || group == IntPtr.Zero ||
+                    FMOD5_System_CreateDSPByType(core, FMOD_DSP_TYPE_FFT, out IntPtr dsp) != FMOD_OK || dsp == IntPtr.Zero)
+                    return false;
+
+                int windowType = windowTypeGetter != null ? Convert.ToInt32(windowTypeGetter.Invoke(manager, null)) : 0;
+                if (FMOD5_DSP_SetParameterInt(dsp, FMOD_DSP_FFT_WINDOWTYPE, windowType) != FMOD_OK ||
+                    FMOD5_DSP_SetParameterInt(dsp, FMOD_DSP_FFT_WINDOWSIZE, FftWindowSize) != FMOD_OK ||
+                    FMOD5_ChannelGroup_AddDSP(group, FMOD_CHANNELCONTROL_DSP_TAIL, dsp) != FMOD_OK)
+                {
+                    FMOD5_DSP_Release(dsp);
+                    return false;
+                }
+
+                state.Group = group;
+                state.Dsp = dsp;
+                state.NextValidate = now + ValidateInterval;
+                manager.init = true;
+                return true;
+            }
+
+            private static bool ReadSpectrum(RadioManager manager, RadioFftState state)
+            {
+                int result = FMOD5_DSP_GetParameterData(state.Dsp, FMOD_DSP_FFT_SPECTRUMDATA, out IntPtr data, out uint dataLen, IntPtr.Zero, 0);
+                if (result == FMOD_ERR_INVALID_HANDLE) return false;
+                if (result != FMOD_OK || data == IntPtr.Zero || dataLen < (uint)(8 + IntPtr.Size) || manager.samples == null)
+                    return true;
+
+                int length = Marshal.ReadInt32(data, 0);
+                int numChannels = Marshal.ReadInt32(data, 4);
+                IntPtr channel0 = Marshal.ReadIntPtr(data, 8);
+                if (length <= 0 || numChannels <= 0 || channel0 == IntPtr.Zero)
+                    return true;
+
+                var samples = manager.samples.AsSpan();
+                CopyScaledSpectrum(channel0, samples, Math.Min(length, samples.Length));
+                return true;
+            }
+
+            private static unsafe void CopyScaledSpectrum(IntPtr channel0, Span<float> samples, int count)
+            {
+                var spectrum = new ReadOnlySpan<float>((void*)channel0, count);
+                for (int i = 0; i < count; i++)
+                    samples[i] = spectrum[i] * 20f;
+            }
+
+            [HarmonyPatch(typeof(RadioManager), nameof(RadioManager.ClearDSP))]
+            [HarmonyPrefix]
+            public static bool ClearDSP(RadioManager __instance)
+            {
+                if (!EnsureFmodBindings()) return true;
+                Release(__instance, clearSamples: false);
+                return false;
+            }
+
+            [HarmonyPatch(typeof(RadioManager), nameof(RadioManager.OnDisable))]
+            [HarmonyPostfix]
+            public static void OnDisable(RadioManager __instance)
+            {
+                if (EnsureFmodBindings()) Release(__instance, clearSamples: false);
+            }
+
+            // Keep a single persistent FFT DSP, avoid StudioSystem.flushCommands(), and copy spectrum data without per-frame allocations.
+            [HarmonyPatch(typeof(RadioManager), nameof(RadioManager.getFFT))]
+            [HarmonyPrefix]
+            public static bool GetFFT(RadioManager __instance)
+            {
+                if (__instance == null || __instance.Pointer == IntPtr.Zero) return false;
+                if (!EnsureFmodBindings()) return true;
+
+                IntPtr ptr = __instance.Pointer;
+                float now = Time.unscaledTime;
+                if (States.TryGetValue(ptr, out var state) && state.Dsp != IntPtr.Zero && now >= state.NextValidate)
+                {
+                    if (FMOD5_ChannelGroup_GetDSPIndex(state.Group, state.Dsp, out _) != FMOD_OK)
+                    {
+                        Release(__instance, clearSamples: true);
+                        state = null;
+                    }
+                    else
+                    {
+                        state.NextValidate = now + ValidateInterval;
+                    }
+                }
+
+                state ??= States[ptr] = new RadioFftState();
+                if (state.Dsp == IntPtr.Zero && !TryAttach(__instance, state, now))
+                    return false;
+
+                if (!ReadSpectrum(__instance, state))
+                    Release(__instance, clearSamples: true);
+
+                return false;
             }
         }
     }
